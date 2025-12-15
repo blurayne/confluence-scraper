@@ -1,0 +1,1464 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"io/ioutil"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"regexp"
+
+	"github.com/JohannesKaufmann/html-to-markdown/v2"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/cenkalti/backoff/v4"
+	"github.com/gosimple/slug"
+	"github.com/playwright-community/playwright-go"
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/time/rate"
+	// "github.com/samber/lo"
+)
+
+var (
+	confluenceBaseURL string
+	token string
+	outputDir string
+	apiRequestsPerSecond int = 4 // New name for the request limiter rate limit
+	maxConcurrentApiThreads int = 4 // New name for the request limiter burst/concurrent threads
+	// New concurrent settings
+	maxConcurrentBrowserPages int = 3 // New setting for max concurrent browser pages/tabs
+	requestsPerSecond int = 4
+	maxConcurrent int = 4
+	defaultPdfTool string = "pdftk"
+	pw *playwright.Playwright
+	browser playwright.Browser
+	pdfLimiter *rate.Limiter
+	requestLimiter *rate.Limiter
+	pageSem *semaphore.Weighted
+	headless bool = true
+	checkIntegrity bool = false
+	grabPass bool = false
+	keepBrowserOpen bool = false
+
+	// Existing flag variables
+	tocPass bool
+	pdfTool string // New flag for tool selection
+	spaceKey string // New flag for the first pass target
+	
+	// --- New flag variables for control ---
+	overwritePDF bool
+	overwriteJSON bool
+	overwriteAll bool
+	specificPageID string
+	forceHeadless bool
+	forceNoHeadless bool
+	findString string
+	findRegex string
+	hadMissingPages bool = false
+)
+
+// Ancestor is a dedicated struct to unify the type definition for Page.Ancestors
+// and the containsAncestor function argument, resolving the type mismatch error.
+type Ancestor struct {
+	ID string `json:"id"`
+	Type string `json:"type"`
+	Title string `json:"title"`
+}
+
+type Author struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+}
+
+type Space struct {
+	Name string `json:"name"`
+	Homepage struct {
+		ID string `json:"id"`
+	} `json:"homepage"`
+}
+
+type Page struct {
+	ID string `json:"id"`
+	Title string `json:"title"`
+	Type string `json:"type"`
+	Author Author `json:"author"`
+	Body struct {
+		Storage struct {
+			Value  string `json:"value"`
+			Representation string `json:"representation"`
+		} `json:"storage"`
+		AnonymousExportView struct {
+			Value  string `json:"value"`
+			Representation string `json:"representation"`
+		} `json:"anonymous_export_view"`
+		StyledView struct {
+			Value  string `json:"value"`
+			Representation string `json:"representation"`
+		} `json:"styled_view"`
+		ExportView struct {
+			Value  string `json:"value"`
+			Representation string `json:"representation"`
+		} `json:"export_view"`
+
+	} `json:"body"`
+	Children struct {
+		Page struct {
+			Results []struct {
+				ID string `json:"id"`
+				Type string `json:"type"`
+				Title string `json:"title"`
+			} `json:"results"`
+		} `json:"page"`  
+	} `json:"children"`  
+	Ancestors []Ancestor // Changed to use the dedicated Ancestor struct
+	Links struct {
+		WebUI string `json:"webui"`
+	} `json:"_links"`
+}
+
+type Results struct {
+	Results []Page `json:"results"`
+	Next string `json:"next"`
+}
+
+// TOCEntry represents a single node in the Table of Contents hierarchy.
+type TOCEntry struct {
+	PageID string
+	Title string
+	Slug string
+	Children []*TOCEntry
+}
+
+// PdftkBookmarkEntry represents the flat list of bookmarks required by PDFtk.
+type PdftkBookmarkEntry struct {
+	Level int
+	Title string
+	Page int // 1-based page number in the final merged document
+}
+
+// QpdfOutlineEntry represents the structure for QPDF's outline/bookmark JSON format.
+type QpdfOutlineEntry struct {
+	Title string `json:"title"`
+	// Destination must be a 1-based page number for qpdf's outline format.
+	Destination string `json:"destination"`
+	Children []QpdfOutlineEntry `json:"children,omitempty"`
+}
+
+
+func init() {
+	confluenceBaseURL = getEnvOrDefault("CONFLUENCE_BASE_URL", confluenceBaseURL)
+	token = getEnvOrDefault("CONFLUENCE_TOKEN", "")
+	outputDir = getEnvOrDefault("OUTPUT_DIR", "output")
+	
+	// Load new/renamed settings from Env Vars
+	apiRequestsPerSecond = getEnvIntOrDefault("API_RPS", apiRequestsPerSecond)
+	maxConcurrentApiThreads = getEnvIntOrDefault("API_THREADS", maxConcurrentApiThreads)
+	maxConcurrentBrowserPages = getEnvIntOrDefault("MAX_CONCURRENT_PAGES", maxConcurrentBrowserPages) // New Env Var
+	
+	// New command-line flags
+	flag.IntVar(&maxConcurrentBrowserPages, "max-pages", maxConcurrentBrowserPages, "Maximum concurrent browser pages (tabs) to open for PDF generation. (Env: MAX_CONCURRENT_PAGES)")
+	flag.IntVar(&apiRequestsPerSecond, "api-rps", apiRequestsPerSecond, "Max number of API requests per second. (Env: API_RPS)")
+	flag.IntVar(&maxConcurrentApiThreads, "api-threads", maxConcurrentApiThreads, "Max concurrent API threads (burst limit). (Env: API_THREADS)")
+
+
+	requestsPerSecond = getEnvIntOrDefault("REQUESTS_PER_SECOND", requestsPerSecond)
+	maxConcurrent = getEnvIntOrDefault("MAX_CONCURRENT", maxConcurrent)
+	
+	// Initialize existing command-line flags
+	flag.BoolVar(&tocPass, "toc-pass", false, "Enable the second pass to generate a master PDF Table of Contents and merge all existing page PDFs.")
+	flag.BoolVar(&checkIntegrity, "verify", false, "Verify data integrity before TOC")
+	flag.StringVar(&pdfTool, "pdf-tool", defaultPdfTool, "Tool to use for PDF merging and bookmarking (qpdf or pdftk). Defaults to qpdf.")
+	flag.StringVar(&spaceKey, "space-key", "", "Space key (e.g., 'NMC') or starting Page ID for the first pass (scraping).")
+
+
+	// --- Initialize new command-line flags ---
+	flag.BoolVar(&overwritePDF, "overwrite-pdf", false, "Do NOT check for existing PDF files; overwrite them.")
+	flag.BoolVar(&overwriteJSON, "overwrite-json", false, "Do NOT check for existing page JSON metadata cache; overwrite it.")
+	flag.BoolVar(&overwriteAll, "overwrite-all", false, "Overwrite ALL existing files (PDFs and JSON metadata). Alias: --overwrite")
+	flag.BoolVar(&overwriteAll, "overwrite", false, "Overwrite ALL existing files (PDFs and JSON metadata). Alias: --overwrite-all")
+	flag.StringVar(&specificPageID, "page-id", "", "Only process and dump the page with the given Page ID (e.g., '12345').")
+	flag.BoolVar(&forceHeadless, "headless", false, "Force the chromeless browser to run in headless mode.")
+	flag.BoolVar(&forceNoHeadless, "no-headless", false, "Force the chromeless browser to run in windowed (non-headless) mode.")
+	flag.StringVar(&findString, "find-string", "", "Plain text string to search for on the webpage. Logs if a match is found.")
+	flag.BoolVar(&keepBrowserOpen, "keep-open", true, "Keep browser open")
+	flag.StringVar(&findRegex, "find-regex", "", "Regex pattern to search for on the webpage. Logs if a match is found.")
+	
+	// Custom usage function
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "A Confluence page scraper and PDF document generator.\n\n")
+		fmt.Fprintf(os.Stderr, "Options:\n")
+		flag.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "\nTo run the first pass (scraping), you MUST provide -target and omit -toc-pass.\n")
+		fmt.Fprintf(os.Stderr, "Example (Scraping): %s -target=NMC\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Example (TOC Generation): %s -toc-pass -pdf-tool=pdftk\n", os.Args[0])
+	}
+
+	// Parse the flags
+	flag.Parse()
+
+    for _, a := range flag.Args() {
+		switch string(a) {
+			case "build":	
+				tocPass = true
+			case "check":
+				checkIntegrity = true
+			case "grab":
+				grabPass = true
+		}
+	}
+	
+	// Apply overwrite-all logic
+	if overwriteAll {
+		overwritePDF = true
+		overwriteJSON = true
+	}
+
+}
+
+
+func main() {
+
+	// 1. Argument validation and Help display
+	if grabPass && specificPageID == "" && spaceKey == "" {
+		flag.Usage()
+		return
+	}
+	if forceHeadless && forceNoHeadless {
+		log.Fatal("Cannot use both -headless and -no-headless.")
+	} else if forceHeadless {
+		headless = true
+	} else if forceNoHeadless {
+		headless = false
+	}		
+	if findString != "" && findRegex != "" {
+		log.Fatal("Cannot use both -find-string and -find-regex.")
+	}
+
+
+	if (grabPass) {
+		if (token == "") {
+			log.Fatal("Please specify CONFLUENCE_TOKEN!")
+		}
+
+		initPlaywright()
+		defer pw.Stop()
+		defer browser.Close()
+		
+		// Initialize the limiters and semaphore
+		requestLimiter = rate.NewLimiter(rate.Limit(apiRequestsPerSecond), maxConcurrentApiThreads)
+		pdfLimiter = rate.NewLimiter(4, 4) // Kept the fixed limit for PDF process rate for now
+		pageSem = semaphore.NewWeighted(int64(maxConcurrentBrowserPages))
+		
+
+		// --- First Pass (Scraping) ---
+		client := &http.Client{}	
+
+		var startPageID string
+		if specificPageID != "" {
+			startPageID = specificPageID
+			// In single page mode, we don't recurse, so we treat it like the root page.
+			spaceKey = specificPageID 
+		} else {
+			// Use target key to find the starting page ID (space or root page ID)
+			startPageID = getPageIDFromTarget(spaceKey)
+		}
+
+		if startPageID == "" {
+			fmt.Println("Invalid starting page ID or key.")
+			return
+		}
+		// log.Printf("Starting Page ID=%s", startPageID)
+
+
+		pagesCh := make(chan Page)
+		
+		// The root page retrievePages will send itself to pagesCh if not cached.
+		go func() {
+			retrievePages(client, fmt.Sprintf("%s/rest/api/content/%s", confluenceBaseURL, startPageID), pagesCh)
+			close(pagesCh)
+		}()
+
+		var wg sync.WaitGroup
+		for page := range pagesCh {
+			wg.Add(1)
+			go func(page Page) {
+				
+				err := processPage(page)
+				
+
+				if (err == nil || keepBrowserOpen)  {
+					defer wg.Done()
+				}
+				if err != nil {
+					log.Fatal(err)
+				}
+			}(page)
+		}
+
+
+		wg.Wait()
+
+		if (hadMissingPages) {
+			log.Fatal("There were errors retrieveing some pages")
+		} else {
+			fmt.Println("All pages retrieved and saved successfully.")
+		}
+
+	}
+
+
+
+	if checkIntegrity {
+		// --- NEW INTEGRITY CHECK BEFORE TOC PASS ---
+		log.Println("Running pre-TOC data integrity check...")
+		pages, err := loadPagesFromCache()
+		if err != nil {
+			log.Fatalf("Failed to load pages from cache for integrity check: %v", err)
+		}
+		
+		missingJSON, missingPDF := checkDataIntegrity(pages)
+		
+		if len(missingJSON) > 0 {
+			log.Fatalf("FATAL: Found %d page IDs referenced as children but missing JSON metadata (cache). Please re-run the scraping pass (-target) to fetch them. Missing IDs: %v", len(missingJSON), missingJSON)
+		}
+		
+		if len(missingPDF) > 0 {
+			log.Printf("WARNING: Found %d pages with JSON metadata but missing a PDF file. The TOC will proceed, but these pages will be missing from the final document. Missing PDFs: %v", len(missingPDF), missingPDF)
+		}
+		return
+	}
+
+	// If tocPass is true, run the second pass and exit
+	if tocPass {
+		
+		runTocPass()
+		return
+	}
+
+
+	
+}
+
+// Modified to handle both space key and direct page ID
+func getPageIDFromTarget(target string) string {
+	if _, err := strconv.Atoi(target); err == nil {
+		// The target is a number, assume it's a page ID
+		return target
+	}
+	// Assume it's a space key
+	return getPageIDFromSpaceKey(target)
+}
+
+func runTocPass() {
+
+
+	initPlaywright()
+
+	// ... (Existing runTocPass function remains the same)
+	log.Println("--- Starting TOC generation and PDF merge pass ---")
+	
+	// 1. Load pages from JSON cache
+	pages, err := loadPagesFromCache()
+	if err != nil {
+		log.Fatalf("Failed to load pages from cache: %v", err)
+	}
+	log.Printf("Successfully loaded %d pages from JSON cache.", len(pages))
+	if len(pages) == 0 {
+		log.Println("No pages found in cache. Please run the first pass without '-toc-pass' first.")
+		return
+	}
+
+	// 2. Build and generate TOC HTML
+	tocHTML, rootPage, err := buildTOC(pages)
+	if err != nil {
+		log.Fatalf("Failed to build hierarchical TOC: %v", err)
+	}
+	log.Printf("Generated hierarchical TOC rooted at: %s", rootPage.Title)
+
+	// 3. Generate TOC PDF
+	tocPDFPath := filepath.Join(outputDir, "Master_TOC_Page.pdf")
+	if err := generateTOCPdf(tocHTML, tocPDFPath); err != nil {
+		log.Fatalf("Failed to generate TOC PDF: %v", err)
+	}
+	log.Printf("Generated TOC PDF: %s", tocPDFPath)
+
+	// 4. Merge PDFs (Using selected tool via os/exec)
+	// We rely on tocMap being populated by buildTOC
+	if err := mergePdfs(pages, tocPDFPath, tocMap[rootPage.ID]); err != nil {
+		log.Fatalf("Failed during PDF merging phase: %v", err)
+	}
+	log.Println("--- TOC Pass Complete. Check 'Master_Document.pdf' for results. ---")
+}
+
+func retrievePages(client *http.Client, url string, pagesCh chan<- Page) {
+	pageID := filepath.Base(url)
+	jsonFilename := getPageJsonFilename(pageID)
+	var page Page
+	var isLoadedFromCache bool = false
+
+	// Check if the page JSON exists (Cache Hit)
+	if !overwriteJSON {
+		if _, err := os.Stat(jsonFilename); err == nil {
+			log.Printf("Loading metadata for page %s from cache: %s", pageID, jsonFilename)
+			data, err := ioutil.ReadFile(jsonFilename)
+			if err == nil {
+				if json.Unmarshal(data, &page) == nil {
+					isLoadedFromCache = true
+				} else {
+					log.Printf("Error unmarshalling JSON cache for ID %s: %v", pageID, err)
+				}
+			} else {
+				log.Printf("Error reading JSON cache file %s: %v", jsonFilename, err)
+			}
+		}
+	}
+
+	// If not loaded from cache, make API request (Cache Miss or --overwrite-json)
+	if !isLoadedFromCache || overwriteJSON {
+		if specificPageID != "" && pageID != specificPageID {
+			// In single page mode, only retrieve the specific page, not its children or siblings
+			return 
+		}
+
+		req, _ := http.NewRequest("GET", url, nil)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		query := req.URL.Query()
+
+		const baseExpand = "body.storage,ancestors,body.anonymous_export_view,body.styled_view,body.export_view,author"
+
+		// Only expand children if not in single page mode
+		if specificPageID == "" {
+			query.Set("expand", baseExpand + ",children.page") // Add children.page for recursion
+		} else {
+			query.Set("expand", baseExpand) // Base expansion for single page mode
+		}		
+		req.URL.RawQuery = query.Encode()
+		requestLimiter.Wait(context.Background())
+
+		log.Printf("Requesting %s",req.URL)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			hadMissingPages = true
+			fmt.Printf("Error retrieving pages: %v\n", err)
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			hadMissingPages = true
+			log.Printf("API request failed for %s with status: %d", url, resp.StatusCode)
+			return
+		}
+		
+		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+			hadMissingPages = true
+			log.Printf("Error decoding API response for %s: %v", url, err)
+			return
+		}
+	}
+	
+	// Condition to process (send to pagesCh):
+	// 1. If it was fetched from the API (Cache Miss).
+	// 2. If --overwrite-json is set (and it was fetched or loaded from cache).
+	// 3. If --overwrite-pdf is set AND it was loaded from cache (ensures PDF generation is attempted).
+	shouldProcessPage := !isLoadedFromCache || overwriteJSON || (isLoadedFromCache && overwritePDF)
+
+	if shouldProcessPage && page.Type == "page" {
+	    pagesCh <- page
+	} else if isLoadedFromCache && !overwriteJSON {
+	    // Only log skip if we loaded from cache AND are not forcing an overwrite of anything.
+	    log.Printf("Skipping content saving for Page ID %s (Title: %s) as JSON cache exists and no content overwrite was requested.", page.ID, page.Title)
+	}
+
+
+
+	// Recursively process children using the page struct (either cached or fetched)
+	if specificPageID == "" {
+		var wg sync.WaitGroup
+		for _, child := range page.Children.Page.Results {
+			wg.Add(1)
+			go func(childID string, title string) {
+				defer wg.Done()
+				log.Printf("Queuing #%s: %s ", childID, title)
+				retrievePages(client, fmt.Sprintf("%s/rest/api/content/%s", confluenceBaseURL, childID), pagesCh)
+			}(child.ID, child.Title)
+		}
+		wg.Wait()
+	}
+}
+
+
+func processPage(page Page) error {
+	var err error
+	
+	pdfLimiter.Wait(context.Background())
+
+	path := outputDir
+	os.MkdirAll(path, os.ModePerm)
+
+	filenameBase := fmt.Sprintf("%s-%s", page.ID, slug.Make(page.Title))
+
+	// Helper to check and write files
+	writeFile := func(filePath string, data []byte) {
+		if err = ioutil.WriteFile(filePath, data, 0644); err != nil {
+			log.Printf("Error writing file %s: %v", filePath, err)
+		}
+	}
+	
+	// 1. Save HTML files (Storage and Export View)
+	writeFile(filepath.Join(path, filenameBase+".storage.html"), []byte(page.Body.Storage.Value))
+	writeFile(filepath.Join(path, filenameBase+".export.html"), []byte(page.Body.ExportView.Value))
+	
+	// 2. Dump HTML from the chromeless browser for the *live* rendered page
+	// We use the same function as PDF generation but only capture HTML
+	liveHTMLPath := filepath.Join(path, filenameBase+".live.html")
+
+	// Acquire semaphore for new page/tab (uses maxConcurrentBrowserPages)
+	if err := pageSem.Acquire(context.Background(), 1); err != nil {
+		fmt.Printf("Failed to acquire semaphore: %v\n", err)
+	}
+	defer pageSem.Release(1)
+
+
+	p, err := browser.NewPage()
+	if err != nil {
+		return fmt.Errorf("Could not init page for live HTML: %v", err)
+	}
+	defer p.Close()
+
+	if err := p.SetExtraHTTPHeaders(map[string]string{
+		"Authorization": fmt.Sprintf("Bearer %s", token),
+	}); err != nil {
+		return err
+	}
+	
+	p.SetDefaultTimeout((30 * time.Second).Seconds() * 1000)
+	if _, err = p.Goto(confluenceBaseURL + page.Links.WebUI); err != nil {
+		return fmt.Errorf("Could not navigate to page for live HTML: %v", err)
+	}
+
+	// Wait for the page to fully render
+	p.WaitForLoadState(playwright.PageWaitForLoadStateOptions{
+		State: playwright.LoadStateNetworkidle,
+		Timeout: playwright.Float(60000), // 60 seconds
+	})
+	
+
+
+	// close Viewtracker errors
+	err = closeAuiMessage(p)
+
+
+	// --- NEW CODE START: Inject CSS to hide AUI closeable messages ---
+	_, err = p.AddStyleTag(playwright.PageAddStyleTagOptions{
+		Content: playwright.String(".aui-message, .atlaskit-portal-container, ul.snp-bylines,  #footer { display: none !important; }"),
+	})
+	if err != nil {
+		log.Printf("Warning: Failed to inject CSS to hide AUI messages for page %s: %v", page.ID, err)
+		// Do not return error, continue to PDF generation
+	}
+	// log.Printf("Injected CSS to hide AUI closeable messages for page %s.", page.ID)
+	// --- NEW CODE END ---
+
+
+	// Search for text before dumping
+	if err := searchPageText(p, page.Title); err != nil {
+		log.Printf("Error searching text on page %s: %v", page.Title, err)
+	}
+
+	// The live browser content is useful, so we write it unconditionally
+	if err := saveLiveHtml(page, p, liveHTMLPath); err != nil {
+		log.Printf("Error saving live HTML for page %s: %v", page.ID, err)
+	}
+
+	// 3. Save Markdown
+	mdPath := filepath.Join(path, filenameBase+".md")
+	// We check for existence of MD only if not overwriting all
+	_, err = os.Stat(mdPath)
+	if overwriteAll || os.IsNotExist(err) {
+		var markdown string
+		markdown, err = htmltomarkdown.ConvertString(
+			page.Body.ExportView.Value,
+			converter.WithDomain(confluenceBaseURL),
+		)
+		if err != nil {
+			log.Printf("Error converting HTML to Markdown for page %s: %v", page.ID, err)
+		} else {
+			writeFile(mdPath, []byte(markdown))
+		}
+	}
+	
+	// 4. Save PDF (with retry logic)
+	pdfPath := filepath.Join(path, filenameBase+".pdf")
+	operation := func() error {
+		// Check for the existence of the full PDF path, respecting --overwrite-pdf
+		if !overwritePDF {
+			if _, err := os.Stat(pdfPath); err == nil {
+				log.Printf("%s already exists, skipping PDF generation (use --overwrite-pdf to force)", pdfPath)
+				return nil
+			} else if !os.IsNotExist(err) {
+				log.Printf("Error checking PDF file status %s: %v", pdfPath, err)
+			}
+		} 
+		
+		err = savePdf(page, p, pdfPath)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+
+	exponentialBackoff := backoff.NewExponentialBackOff()
+	exponentialBackoff.MaxElapsedTime = 2 * time.Minute
+	err = backoff.Retry(operation, exponentialBackoff)
+	if err != nil {
+		log.Fatalf("could not save PDF after %s: %v", exponentialBackoff.MaxElapsedTime, err)
+	}
+
+	// 5. Save Page JSON (as requested: {pageId}.page.json)
+	jsonFilename := getPageJsonFilename(page.ID)
+	
+	// Write JSON only if --overwrite-json is set OR the file doesn't exist
+	_, err = os.Stat(jsonFilename)
+	if overwriteJSON || os.IsNotExist(err) {
+		pageJSON, err := json.MarshalIndent(page, "", " ")
+		if err != nil {
+			log.Printf("Error marshalling page %s to JSON: %v", page.ID, err)
+			return err
+		}
+		if err = ioutil.WriteFile(jsonFilename, pageJSON, 0644); err != nil {
+			log.Printf("Error writing page JSON file %s: %v", jsonFilename, err)
+			return err
+		} else {
+			log.Printf("Saved page JSON (metadata cache): %s", jsonFilename)
+			return err
+		}
+	} 
+	log.Printf("Skipping page JSON write (metadata cache) for %s as it exists.", jsonFilename)
+	return nil
+}
+
+// saveLiveHtml navigates the browser to the page and dumps the final HTML content.
+func saveLiveHtml(page Page, p playwright.Page, htmlFilepath string) error {
+	
+	// Get the final rendered HTML content
+	htmlContent, err := p.Content()
+	if err != nil {
+		return fmt.Errorf("could not get page content: %v", err)
+	}
+	
+	// Write the HTML to file
+	if err := ioutil.WriteFile(htmlFilepath, []byte(htmlContent), 0644); err != nil {
+		return fmt.Errorf("error writing live HTML file %s: %v", htmlFilepath, err)
+	}
+	log.Printf("Saved live rendered HTML: %s", htmlFilepath)
+	
+	return nil
+}
+
+// searchPageText checks the page's inner text for a given string or regex.
+func searchPageText(p playwright.Page, pageTitle string) error {
+	if findString == "" && findRegex == "" {
+		return nil // No search requested
+	}
+
+	content, err := p.InnerText("body") // Get text content of the page body
+	if err != nil {
+		return fmt.Errorf("failed to get inner text: %v", err)
+	}
+	
+	found := false
+	var logMsg string
+	
+	if findString != "" {
+		if strings.Contains(content, findString) {
+			found = true
+			logMsg = fmt.Sprintf("Page '%s' (ID: %s) MATCHED plain text: '%s'", pageTitle, filepath.Base(p.URL()), findString)
+		}
+	} else if findRegex != "" {
+		r, err := regexp.Compile(findRegex)
+		if err != nil {
+			return fmt.Errorf("invalid regex pattern '%s': %v", findRegex, err)
+		}
+		if r.MatchString(content) {
+			found = true
+			logMsg = fmt.Sprintf("Page '%s' (ID: %s) MATCHED regex: '%s'", pageTitle, filepath.Base(p.URL()), findRegex)
+		}
+	}
+	
+	if found {
+		log.Println(logMsg)
+	} else {
+		log.Printf("Page '%s' (ID: %s) did NOT match search criteria.", pageTitle, filepath.Base(p.URL()))
+	}
+	
+	return nil
+}
+
+func initPlaywright() () {
+	var err error
+
+	if browser != nil {
+		return
+	}
+	pw, err = playwright.Run()
+	if err != nil {
+		log.Fatalf("could not start playwright: %v", err)
+	}
+
+	// Playwright: Launch the browser ONLY ONCE. This will be the single window.
+	browser, err = pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{
+		Headless: playwright.Bool(headless),
+	})
+	if err != nil {
+		log.Fatalf("could not launch browser: %v", err)
+	}
+	// Note: We no longer create a new browser instance per PDF/page/tab, 
+    // only a single browser instance is used.
+}
+
+func savePdf(page Page, p playwright.Page, pdfFilepath string) (error) {
+
+	/*
+	// Playwright: Open a new PAGE (tab) from the existing browser instance
+	p, err := browser.NewPage()
+	if err != nil {
+		return err
+	}
+	defer p.Close() // Close the page/tab when done
+
+	err = p.SetExtraHTTPHeaders(map[string]string{
+		"Authorization": fmt.Sprintf("Bearer %s", token),
+	});
+	if err != nil {
+		return err
+	}
+	
+	p.SetDefaultTimeout((30 * time.Second).Seconds() * 1000)
+	_, err = p.Goto(confluenceBaseURL + page.Links.WebUI);
+
+	p.WaitForLoadState(playwright.PageWaitForLoadStateOptions{
+		State: playwright.LoadStateNetworkidle,
+		Timeout: playwright.Float(30000), // 30 seconds in millisec
+	})
+	*/
+
+	_, err := p.PDF(playwright.PagePdfOptions{
+		Path:  playwright.String(pdfFilepath),
+		PrintBackground: playwright.Bool(true), // Ensure background color/styling renders
+		Margin: &playwright.Margin{
+			Top: playwright.String("20mm"),
+			Right: playwright.String("20mm"),
+			Bottom: playwright.String("20mm"),
+			Left: playwright.String("20mm"),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("could not create PDF for page %s: %v", page.ID, err)
+	}
+	log.Printf("Generated PDF: %s", pdfFilepath)
+	return nil
+}
+
+
+func getEnvOrDefault(key, defaultValue string) string {
+	value := os.Getenv(key)
+	if value == "" {
+		return defaultValue
+	}
+	return value
+}
+
+func getEnvIntOrDefault(key string, defaultValue int) int {
+	value := os.Getenv(key)
+	if value == "" {
+		return defaultValue
+	}
+	intValue, err := strconv.Atoi(value)
+	if err != nil {
+		// Log the error but return default
+		log.Printf("Warning: Environment variable %s ('%s') is not an integer. Using default: %d", key, value, defaultValue)
+		return defaultValue
+	}
+	return intValue
+}
+
+
+
+// loadPagesFromCache reads all *.page.json files and returns a map of PageID to Page.
+func loadPagesFromCache() (map[string]Page, error) {
+	pages := make(map[string]Page)
+	err := os.MkdirAll(outputDir, os.ModePerm)
+	if err != nil {
+		return nil, fmt.Errorf("could not create output directory: %v", err)
+	}
+
+	files, err := ioutil.ReadDir(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("could not read output directory: %v", err)
+	}
+
+	for _, file := range files {
+		if strings.HasSuffix(file.Name(), ".page.json") {
+			filePath := filepath.Join(outputDir, file.Name())
+			data, err := ioutil.ReadFile(filePath)
+			if err != nil {
+				log.Printf("Error reading %s: %v", filePath, err)
+				continue
+			}
+
+			var page Page
+			if err := json.Unmarshal(data, &page); err != nil {
+				log.Printf("Error unmarshalling JSON from %s: %v", filePath, err)
+				continue
+			}
+			pages[page.ID] = page
+		}
+	}
+	return pages, nil
+}
+
+
+// Global map accessible by runTocPass and buildTOC
+var tocMap map[string]*TOCEntry 
+
+// buildTOC constructs the hierarchical TOC structure and generates the HTML.
+func buildTOC(pages map[string]Page) (string, Page, error) {
+	// 1. Find the root page (page with the fewest or no ancestors)
+	var rootPage Page
+	rootAncestorCount := -1
+	
+	// Reset/Initialize tocMap here
+	tocMap = make(map[string]*TOCEntry)
+
+	for _, page := range pages {
+		// Initialize the TOCEntry
+		entry := &TOCEntry{
+			PageID: page.ID,
+			Title: page.Title,
+			Slug: slug.Make(page.Title),
+			Children: make([]*TOCEntry, 0),
+		}
+		tocMap[page.ID] = entry
+
+		// Determine the root page
+		ancestorCount := len(page.Ancestors)
+		if rootAncestorCount == -1 || ancestorCount < rootAncestorCount {
+			rootAncestorCount = ancestorCount
+			rootPage = page
+		}
+	}
+	
+	// Handle case where no pages were loaded
+	if rootPage.ID == "" {
+		return "", Page{}, fmt.Errorf("could not determine root page")
+	}
+
+	// 2. Build the tree structure by assigning children to their parents
+	rootEntries := make([]*TOCEntry, 0)
+	
+	// Find all unique IDs to determine which ones are children vs. root
+	allIDs := make(map[string]struct{})
+	for id := range pages {
+		allIDs[id] = struct{}{}
+	}
+
+	for _, page := range pages {
+		// The parent is the last ancestor in the list
+		if len(page.Ancestors) > 0 {
+			parentID := page.Ancestors[len(page.Ancestors)-1].ID
+			
+			// Only link if the parent is also in our loaded pages (i.e., not an external page or a space root)
+			if parentEntry, ok := tocMap[parentID]; ok {
+				childEntry := tocMap[page.ID]
+				parentEntry.Children = append(parentEntry.Children, childEntry)
+			} else if page.ID == rootPage.ID {
+				// This is the starting page itself (the initial pageID passed to the scraper)
+				rootEntries = append(rootEntries, tocMap[page.ID])
+			}
+		} else {
+			// This page has no ancestors, must be a root.
+			rootEntries = append(rootEntries, tocMap[page.ID])
+		}
+	}
+	
+rootEntry := tocMap[rootPage.ID] // Ensure the entry for the root page is set
+
+for _, page := range pages {
+    // We only care about pages that have children in the results array
+    if len(page.Children.Page.Results) > 0 {
+        parentEntry, ok := tocMap[page.ID]
+        if !ok {
+            // Should not happen if page.ID is in the map, but a good guard
+            continue
+        }
+
+        // Iterate over the children results in the order provided by the API
+        for _, childRef := range page.Children.Page.Results {
+            childEntry, ok := tocMap[childRef.ID]
+            // Only add the child if we have its metadata (it was successfully scraped)
+            if ok {
+                parentEntry.Children = append(parentEntry.Children, childEntry)
+            }
+        }
+    }
+}	
+	
+	// 4. Generate HTML
+	var sb strings.Builder
+	sb.WriteString("<!DOCTYPE html><html><head><title>Table of Contents</title>")
+	sb.WriteString("<style>body { font-family: sans-serif; margin: 40px; } ul { list-style: none; padding-left: 20px; } li { margin-bottom: 8px; } a { text-decoration: none; color: #1050a0; } h1 { border-bottom: 2px solid #ccc; padding-bottom: 10px; }</style>")
+	sb.WriteString("</head><body>")
+	sb.WriteString(fmt.Sprintf("<h1>%s</h1>", rootEntry.Title))
+	
+	var renderTOC func(*TOCEntry)
+	renderTOC = func(entry *TOCEntry) {
+		// The link URL is a placeholder. For actual PDF bookmarks, the anchor is internal.
+		// We use a clean anchor ID here to signify the target page.
+		anchorID := fmt.Sprintf("page-%s", entry.PageID)
+		sb.WriteString(fmt.Sprintf(`<li><a href="#%s">%s</a>`, anchorID, entry.Title))
+		if len(entry.Children) > 0 {
+			sb.WriteString("<ul>")
+			for _, child := range entry.Children {
+				renderTOC(child)
+			}
+			sb.WriteString("</ul>")
+		}
+		sb.WriteString("</li>")
+	}
+
+	sb.WriteString("<ul>")
+	// Render the root itself (as the main title)
+	// Render children of the root
+	for _, child := range rootEntry.Children {
+		renderTOC(child)
+	}
+	sb.WriteString("</ul>")
+	sb.WriteString("</body></html>")
+
+	return sb.String(), rootPage, nil
+}
+
+
+// generateTOCPdf uses Playwright to convert the TOC HTML to a PDF.
+func generateTOCPdf(htmlContent string, pdfFilepath string) error {
+
+
+	p, err := browser.NewPage()
+	if err != nil {
+		return fmt.Errorf("could not init page: %v", err)
+	}
+	defer p.Close()
+
+	// Load the HTML content directly
+	if err := p.SetContent(htmlContent); err != nil { 
+		return fmt.Errorf("could not set HTML content: %v", err)
+	}
+
+	// Wait for network to be idle, though local content should be instant
+	p.WaitForLoadState(playwright.PageWaitForLoadStateOptions{
+		State: playwright.LoadStateNetworkidle,
+		Timeout: playwright.Float(30000), // 30 seconds
+	})
+
+	_, err = p.PDF(playwright.PagePdfOptions{
+		Path:     playwright.String(pdfFilepath),
+		PrintBackground: playwright.Bool(true), // Ensure background color/styling renders
+		Margin: &playwright.Margin{
+			Top:  playwright.String("20mm"),
+			Right: playwright.String("20mm"),
+			Bottom: playwright.String("20mm"),
+			Left: playwright.String("20mm"),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("could not create TOC PDF: %v", err)
+	}
+	return nil
+}
+
+// getPageJsonFilename constructs the path for the JSON metadata cache file.
+func getPageJsonFilename(pageID string) string {
+	// The path will be outputDir/{pageId}.page.json
+	return filepath.Join(outputDir, pageID+".page.json")
+}
+
+
+// getPageCount executes 'qpdf --show-npages' to get the page count of a PDF file.
+// We rely on qpdf being available for this minimal task regardless of the merge tool.
+func getPageCount(pdfPath string) (int, error) {
+	// We use the full path to avoid issues with working directory
+	cmd := exec.Command("qpdf", "--show-npages", pdfPath)
+	output, err := cmd.Output()
+	if err != nil {
+		// Attempt to use pdftk to dump data and parse the page count if qpdf fails
+		// pdftk is not guaranteed to be present either, but provides a fallback
+		if strings.Contains(err.Error(), "executable file not found") {
+			log.Printf("Warning: qpdf not found for page counting. Trying pdftk.")
+			return getPageCountPdftk(pdfPath)
+		}
+
+		return 0, fmt.Errorf("failed to get page count for %s (qpdf): %w, output: %s", pdfPath, err, output)
+	}
+
+	countStr := strings.TrimSpace(string(output))
+	count, err := strconv.Atoi(countStr)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse page count '%s' (qpdf): %w", countStr, err)
+	}
+	return count, nil
+}
+
+
+// buildPdftkBookmarks recursively generates the flat list of bookmarks required by PDFtk.
+func buildPdftkBookmarks(entries []*TOCEntry, level int, pageOffsets map[string]int) []PdftkBookmarkEntry {
+	var bookmarks []PdftkBookmarkEntry
+	for _, entry := range entries {
+		// Use the stored page offset for the 1-based page number
+		page := pageOffsets[entry.PageID]
+		if page == 0 {
+			continue // Skip if the PDF was missing
+		}
+		
+		bookmarks = append(bookmarks, PdftkBookmarkEntry{
+			Level: level,
+			Title: entry.Title,
+			Page:  page,
+		})
+
+		if len(entry.Children) > 0 {
+			childBookmarks := buildPdftkBookmarks(entry.Children, level+1, pageOffsets)
+			bookmarks = append(bookmarks, childBookmarks...)
+		}
+	}
+	return bookmarks
+}
+
+// writePdftkBookmarkFile converts the Go struct slice into PDFtk's plain text format.
+func writePdftkBookmarkFile(entries []PdftkBookmarkEntry, filePath string) error {
+	var sb strings.Builder
+	for _, entry := range entries {
+		sb.WriteString(fmt.Sprintf("BookmarkBegin\n"))
+		sb.WriteString(fmt.Sprintf("BookmarkTitle: %s\n", entry.Title))
+		sb.WriteString(fmt.Sprintf("BookmarkLevel: %d\n", entry.Level))
+		sb.WriteString(fmt.Sprintf("BookmarkPageNumber: %d\n", entry.Page))
+	}
+	return ioutil.WriteFile(filePath, []byte(sb.String()), 0644)
+}
+
+// buildQpdfOutline recursively generates the QPDF outline structure.
+func buildQpdfOutline(entry *TOCEntry, pageOffsets map[string]int) QpdfOutlineEntry {
+	outline := QpdfOutlineEntry{
+		Title: entry.Title,
+		// Destination is the 1-based start page number of this entry in the merged PDF.
+		// If the page ID isn't in the offset map, link to page 1.
+		Destination: fmt.Sprintf("%d", pageOffsets[entry.PageID]),
+	}
+
+	for _, childEntry := range entry.Children {
+		childOutline := buildQpdfOutline(childEntry, pageOffsets)
+		outline.Children = append(outline.Children, childOutline)
+	}
+
+	return outline
+}
+
+
+// --- PDF Tool Implementation Functions ---
+
+func mergeWithQpdf(mergeFilePaths []string, rootEntry *TOCEntry, pageOffsets map[string]int) error {
+	log.Println("--- Executing QPDF Merge/Outline Injection ---")
+
+	tempDocPath := filepath.Join(outputDir, "Master_Document_TEMP.pdf")
+	finalDocPath := filepath.Join(outputDir, "Master_Document.pdf")
+	outlineJsonPath := filepath.Join(outputDir, "outlines.json")
+	
+	// 1. Generate QPDF Outline JSON
+	
+	// Use the root entry's children for the top level of the outline
+	var outlineEntries []QpdfOutlineEntry
+	for _, childEntry := range rootEntry.Children {
+		outlineEntries = append(outlineEntries, buildQpdfOutline(childEntry, pageOffsets))
+	}
+	
+	outlineJSON, err := json.MarshalIndent(outlineEntries, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal QPDF outline JSON: %w", err)
+	}
+	if err := ioutil.WriteFile(outlineJsonPath, outlineJSON, 0644); err != nil {
+		return fmt.Errorf("failed to write QPDF outline JSON file: %w", err)
+	}
+	log.Printf("   -> Wrote outline structure to %s", outlineJsonPath)
+
+	// 2. Execute QPDF Merge Command
+	
+	// qpdf --empty --pages file1.pdf file2.pdf -- output.pdf
+	qpdfMergeCmdArgs := []string{"--empty", "--pages"}
+	qpdfMergeCmdArgs = append(qpdfMergeCmdArgs, mergeFilePaths...)
+	qpdfMergeCmdArgs = append(qpdfMergeCmdArgs, "--", tempDocPath)
+
+	mergeCmd := exec.Command("qpdf", qpdfMergeCmdArgs...)
+	if output, err := mergeCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("qpdf merge failed: %w, output: %s", err, output)
+	}
+	// Removed unused 'output' declaration from successful path to fix declared-and-not-used error
+	log.Printf("   -> Successfully merged documents into %s", tempDocPath)
+
+	// 3. Execute QPDF Outline Injection Command (Requires modern qpdf)
+	
+	// qpdf temp.pdf --add-json-outline=outlines.json -- Master_Document.pdf
+	outlineCmd := exec.Command("qpdf", tempDocPath, "--add-json-outline="+outlineJsonPath, "--", finalDocPath)
+	if _, err := outlineCmd.CombinedOutput(); err != nil {
+		log.Printf("Warning: QPDF outline injection failed. This often means the qpdf version is too old. Error: %v", err)
+		
+		// If outline injection fails, try to save the merged PDF without outlines as a fallback
+		if err := os.Rename(tempDocPath, finalDocPath); err != nil {
+			return fmt.Errorf("qpdf outline injection failed AND fallback rename failed: %w", err)
+		}
+		log.Printf("   -> Falling back: Saved merged document (without outlines) as %s", finalDocPath)
+		os.Remove(outlineJsonPath)
+		return nil // Success with fallback
+	}
+	log.Printf("   -> Successfully injected outlines into %s", finalDocPath)
+
+	// 4. Cleanup
+	os.Remove(tempDocPath)
+	os.Remove(outlineJsonPath)
+	
+	return nil
+}
+
+func mergeWithPdftk(mergeFilePaths []string, rootEntry *TOCEntry, pageOffsets map[string]int) error {
+	log.Println("--- Executing PDFtk Merge/Outline Injection ---")
+
+	tempDocPath := filepath.Join(outputDir, "Master_Document_TEMP.pdf")
+	finalDocPath := filepath.Join(outputDir, "Master_Document.pdf")
+	bookmarkFilePath := filepath.Join(outputDir, "bookmarks.txt")
+
+	// 1. Generate PDFtk Bookmark File
+	
+	// Use the root entry's children for the top level of the outline (Level 1)
+	bookmarkEntries := buildPdftkBookmarks(rootEntry.Children, 1, pageOffsets)
+
+	if err := writePdftkBookmarkFile(bookmarkEntries, bookmarkFilePath); err != nil {
+		return fmt.Errorf("failed to write PDFtk bookmark file: %w", err)
+	}
+	log.Printf("   -> Wrote bookmark structure to %s", bookmarkFilePath)
+
+	// 2. Execute PDFtk Merge Command
+	
+	// pdftk file1 file2 file3 cat output temp.pdf
+	pdftkMergeCmdArgs := append(mergeFilePaths, "cat", "output", tempDocPath)
+
+	mergeCmd := exec.Command("pdftk", pdftkMergeCmdArgs...)
+	if output, err := mergeCmd.CombinedOutput(); err != nil {
+		if strings.Contains(err.Error(), "executable file not found") {
+			return fmt.Errorf("pdftk not found. Please ensure 'pdftk' is installed and in your PATH. Merge failed: %w", err)
+		}
+		return fmt.Errorf("pdftk merge failed: %w, output: %s", err, output)
+	}
+	log.Printf("   -> Successfully merged documents into %s", tempDocPath)
+
+
+	// 3. Execute PDFtk Bookmark Injection Command
+	
+	// pdftk temp.pdf update_info_utf8 bookmarks.txt output Master_Document.pdf
+	pdftkUpdateCmdArgs := []string{
+		tempDocPath,
+		"update_info_utf8",
+		bookmarkFilePath,
+		"output",
+		finalDocPath,
+	}
+
+	updateCmd := exec.Command("pdftk", pdftkUpdateCmdArgs...)
+	if output, err := updateCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("pdftk bookmark injection failed: %w, output: %s", err, output)
+	}
+	log.Printf("   -> Successfully injected outlines into %s", finalDocPath)
+
+	// 4. Cleanup
+	os.Remove(tempDocPath)
+	// os.Remove(bookmarkFilePath)
+
+	return nil
+}
+
+// buildOrderedMergeList performs a depth-first traversal of the TOC tree
+// to get the correct order for PDF merging.
+func buildOrderedMergeList(entry *TOCEntry, orderedList *[]*TOCEntry) {
+	*orderedList = append(*orderedList, entry)
+	for _, child := range entry.Children {
+		buildOrderedMergeList(child, orderedList)
+	}
+}
+
+
+// mergePdfs orchestrates the merge based on the selected tool.
+func mergePdfs(pages map[string]Page, tocPDFPath string, rootEntry *TOCEntry) error {
+	
+	// 1. Determine the ordered list of PDFs to merge by depth-first traversal
+	var orderedContentEntries []*TOCEntry
+	
+	// Start the traversal with the children of the root (since the root itself
+	// is usually the space home page, which often isn't merged content).
+	// If you want the root page content included, you'd start the traversal 
+	// with a list containing just rootEntry, but standard practice here is children.
+    
+    // The tocMap is already built hierarchically by buildTOC and contains the entire structure.
+    // We now just need a flat list in the correct order.
+	
+	for _, child := range rootEntry.Children {
+		buildOrderedMergeList(child, &orderedContentEntries)
+	}
+
+	// Map to store the 1-based starting page number for each document (PageID -> PageNumber)
+	pageOffsets := make(map[string]int)
+	var mergeFilePaths []string
+	currentPageCount := 0
+	
+	// --- A. Process TOC PDF ---
+	tocPages, err := getPageCount(tocPDFPath)
+	if err != nil {
+		log.Printf("Warning: Could not determine TOC page count: %v. Assuming 1 page.", err)
+		tocPages = 1
+	}
+	mergeFilePaths = append(mergeFilePaths, tocPDFPath)
+	
+// --- B. Process Content PDFs (Using the new ordered list) ---
+	for _, entry := range orderedContentEntries {
+		filenameBase := fmt.Sprintf("%s-%s", entry.PageID, entry.Slug)
+		pdfPath := filepath.Join(outputDir, filenameBase+".pdf")
+		
+		pageCount := 0
+		if _, err := os.Stat(pdfPath); err == nil {
+			pageCount, err = getPageCount(pdfPath)
+			if err != nil {
+				log.Printf("Warning: Failed to get page count for %s. Skipping: %v", pdfPath, err)
+				continue
+			}
+			
+			// Store the starting page number for the bookmark (1-based index: TOC pages + accumulated content pages + 1)
+			pageOffsets[entry.PageID] = tocPages + currentPageCount + 1
+			
+			// Add to merge list
+			mergeFilePaths = append(mergeFilePaths, pdfPath)
+			currentPageCount += pageCount
+		} else {
+			log.Printf("Warning: PDF file not found for page ID %s (Title: %s). Skipping.", entry.PageID, entry.Title)
+		}
+	}
+	
+	if len(mergeFilePaths) <= 1 {
+		log.Println("No content PDFs found to merge after TOC. Skipping final merge.")
+		return nil
+	}
+
+	log.Println("Start Merge")
+
+	// 2. Call the appropriate merge function
+	switch strings.ToLower(pdfTool) {
+	case "qpdf":
+		return mergeWithQpdf(mergeFilePaths, rootEntry, pageOffsets)
+	case "pdftk":
+		return mergeWithPdftk(mergeFilePaths, rootEntry, pageOffsets)
+	default:
+		return fmt.Errorf("unrecognized PDF tool: %s. Must be 'qpdf' or 'pdftk'", pdfTool)
+	}
+}
+
+// containsAncestor uses the dedicated Ancestor struct type.
+func containsAncestor(ancestors []Ancestor, targetID string) bool {
+	for _, a := range ancestors {
+		if a.ID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+
+
+func getPageIDFromSpaceKey(spaceKey string) string {
+	// Construct the API URL for searching pages by URL
+	apiURL := fmt.Sprintf("%s/rest/api/space/%s?expand=homepage", confluenceBaseURL, url.QueryEscape(spaceKey))
+
+	req, _ := http.NewRequest("GET", apiURL, nil)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Printf("Error getting space: %v\n", err)
+		return ""
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		var space Space;
+		json.NewDecoder(resp.Body).Decode(&space)
+		log.Printf("%s",space.Homepage.ID)
+		return space.Homepage.ID
+	}
+
+	return ""
+}
+
+
+// getPageCountPdftk uses pdftk to dump data and extract the number of pages.
+func getPageCountPdftk(pdfPath string) (int, error) {
+	cmd := exec.Command("pdftk", pdfPath, "dump_data")
+	output, err := cmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get page count for %s (pdftk): %w", pdfPath, err)
+	}
+
+	// Look for the "NumberOfPages:" line in the output
+	lines := strings.Split(string(output), "\n")
+	for _, line := range lines {
+		if strings.HasPrefix(line, "NumberOfPages:") {
+			parts := strings.Split(line, ":")
+			if len(parts) == 2 {
+				countStr := strings.TrimSpace(parts[1])
+				count, err := strconv.Atoi(countStr)
+				if err == nil {
+					return count, nil
+				}
+			}
+		}
+	}
+	return 0, fmt.Errorf("failed to find NumberOfPages in pdftk output for %s", pdfPath)
+}
+
+
+// getPagePdfFilename constructs the path for the final PDF file.
+func getPagePdfFilename(pageID string, pageTitle string) string {
+	// The filename logic is: {pageId}-{slug.Make(pageTitle)}.pdf
+	filenameBase := fmt.Sprintf("%s-%s", pageID, slug.Make(pageTitle))
+	return filepath.Join(outputDir, filenameBase+".pdf")
+}
+
+// --- New Integrity Check Function ---
+
+// checkDataIntegrity verifies that all referenced children have JSON files
+// and that all pages with JSON files have corresponding PDF files.
+func checkDataIntegrity(pages map[string]Page) (missingJSON []string, missingPDF []string) {
+	log.Println("--- Starting Data Integrity Check ---")
+
+	// Set to track all page IDs found in the cache
+	cachedIDs := make(map[string]struct{})
+	for id := range pages {
+		cachedIDs[id] = struct{}{}
+	}
+
+	// Set to track all page IDs referenced as children (should be in cachedIDs)
+	referencedIDs := make(map[string]struct{})
+
+	// 1. Check for missing JSON files (referenced children missing from cache)
+	for _, page := range pages {
+		// Collect all children IDs referenced in the JSON
+		for _, child := range page.Children.Page.Results {
+			referencedIDs[child.ID] = struct{}{}
+		}
+	}
+
+	for id := range referencedIDs {
+		// If a referenced child ID is NOT in the cached IDs, the JSON is missing.
+		if _, ok := cachedIDs[id]; !ok {
+			missingJSON = append(missingJSON, id)
+		}
+	}
+
+	// 2. Check for missing PDF files (cached JSON pages without a PDF)
+	for id, page := range pages {
+		pdfPath := getPagePdfFilename(id, page.Title)
+		// Check for the existence of the PDF file
+		if _, err := os.Stat(pdfPath); os.IsNotExist(err) {
+			missingPDF = append(missingPDF, fmt.Sprintf("%s (Title: %s)", id, page.Title))
+		}
+	}
+
+	// Sort lists for clean output
+	sort.Strings(missingJSON)
+	sort.Strings(missingPDF)
+
+	if len(missingJSON) == 0 && len(missingPDF) == 0 {
+		log.Println("✅ Data integrity check passed: No missing JSON or PDF files found.")
+	} else {
+		log.Println("⚠️ Data integrity check found missing files.")
+	}
+
+	return missingJSON, missingPDF
+}
+
+
+func closeAuiMessage(page playwright.Page) error {
+	
+	// Create a single selector string combining multiple closure methods for efficiency:
+	selector := "button[aria-label*=Close i] not(.done-by-playwright)"
+
+	found := false
+	for {
+
+		// 1. Locate the first visible element matching the combined selector.
+		// Setting State: "visible" ensures we only try to click buttons currently on the screen.
+		closeButtonLocator := page.Locator(selector, playwright.PageLocatorOptions{
+			HasNot: page.Locator(":disabled"), 
+		}).First()
+		
+		count, err := closeButtonLocator.Count()
+		if err != nil {
+			return fmt.Errorf("error counting close buttons: %v", err)
+		}
+		
+		if count == 0 {
+			break
+		}
+
+		found = true
+
+		handle, err := closeButtonLocator.ElementHandle()
+		if err != nil {
+			log.Printf("Warning: Could not get element handle before clicking. Error: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		_, evalErr := handle.Evaluate("el => el.classList.add('done-by-playwright')", nil)
+		if evalErr != nil {
+			log.Printf("Warning: Failed to add class 'done-by-playwright'. Error: %v", evalErr)
+		}
+
+
+		clickErr := closeButtonLocator.Click(playwright.LocatorClickOptions{
+			Timeout: playwright.Float(15000), 
+		})		
+ 		if clickErr != nil {
+			// If clicking fails (e.g., element disappeared between count and click, or covered)
+			// we log the error and try the next iteration, which will recount.
+			log.Printf("Warning: Failed to click close button. Trying next iteration. Error: %v", clickErr)
+			// Introduce a small pause before retrying to let the page settle
+			time.Sleep(100 * time.Millisecond)		
+			continue
+		}
+
+		log.Printf("A close button was clicked. Checking for more...")
+
+	}
+	if found  {
+		time.Sleep(200 * time.Millisecond) 
+	}
+	return nil
+}
