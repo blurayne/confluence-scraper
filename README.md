@@ -2,16 +2,18 @@
 
 ## About
 
-A command-line tool to scrape a Confluence space, save pages as HTML, 
-Markdown, and PDF, and then merge the PDFs into a single document with a 
-table of contents.
+A command-line tool to scrape a Confluence space using Playwright with chromeless chromium, save pages as HTML, Markdown, and PDF, and then merge the PDFs into a single document with a table of contents.
 
-Formats:
+Currently dumpd formats:
 
 - PDF
 - Markdown
 - HTML
 - Raw (Confluence Storage Format)
+
+## TODO
+
+- [ ] Support downloading/embedding attachments
 
 ## Setup
 
