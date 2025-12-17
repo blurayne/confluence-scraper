@@ -41,12 +41,8 @@ go build
 ## Usage
 
 ```bash
-export CONFLUENCE_TOKEN=MDAzO5YyNjE…VVX233GYD+y7aGDaidi
-export CONFLUENCE_BASE_URL=https://internal.mylab.com/confluence
-
-$ ./confluence-dumper
-
-Configuration can be provided via command-line flags, environment variables,
+$ ./confluence-scraper --help
+rovided via command-line flags, environment variables,
 or a config file (default: $HOME/.confluence-scraper.yaml).
 
 Environment variables are prefixed with 'CONFLUENCE_'. For example, 
@@ -81,27 +77,45 @@ Flags:
 Use "confluence-scraper [command] --help" for more information about a command.
 ```
 
+You can also setup ENV for the "easy job"
 
 ```bash
-tart with dumping a space by 
+export CONFLUENCE_TOKEN=MDAzO5YyNjE…VVX233GYD+y7aGDaidi
+export CONFLUENCE_BASE_URL=https://internal.mylab.com/confluence
+```
+
+Then start grabbing the content
+
+```bash
 ./confluence-dumper grab -page-key SPACEKEY
 ./confluence-dumper grab -page-id ID
+```
 
-# Integrity check if you got all the pages
-./confluence-dumper -page-id ID check
+Before continuing an Integrity check us advused
+
+```bash
+./confluence-dumper check
 2025/12/01 12:17:52 Running pre-TOC data integrity check...
 2025/12/01 12:17:56 --- Starting Data Integrity Check ---
 2025/12/01 12:17:56 ⚠️ Data integrity check found missing files.
 2025/12/01 12:17:56 FATAL: Found 44 page IDs referenced as children but missing JSON metadata (cache). Please re-run the scraping pass (-target) to fetch them. Missing IDs: [174392216 297269769 302877016 315643535 315643647 318924604 343223213 350012244 350921365 371116443 373913113 374156685 380580750 395825411 395825413 395825418 395825450 395978352 395989302 403657165 404359645 431303635 474096569 621155835 621155837 621160489 791253140 791253146 803451602 803452375 803454118 805938720 94715701 94715778 94715987 94716031 94724743 94724828 94724833 94724846 94724863 94724897 94724903 94724940]
+```
 
-# If integrity fails just re-run or fix the code first
+If integrity fails just re-run or fix the code first
+
+```bash
 ./confluence-dumper grab -page-key SPACEKEY
+```
 
-# After you got the JSON generate the pdf with the toc-pass
+After you got the JSON generate the PDF with the toc-pass. 
+
+```bash
 ./confluence-dumper toc
+```
 
-# you can also specify the PDF tool which is used for merging (system-exec since only propriety go-libs at the moment)
-./confluence-dumper toc-pdf-tool qpdf 
+For generating the PDF we currently use CLI tools like qpdf or pdftk (default). Currently only propriety go-libs do support merging and bookmarks at the moment.
+
+```bash
+./confluence-dumper toc -pdf-tool qpdf 
 ./confluence-dumper toc -pdf-tool pdftk
-
 ```
