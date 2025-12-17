@@ -1,4 +1,4 @@
-# Confluence Space Dumper
+# Confluence Scraper
 
 ## About
 
@@ -79,9 +79,11 @@ Flags:
       --token string                 Confluence API token
 
 Use "confluence-scraper [command] --help" for more information about a command.
-
 ```
-# Start with dumping a space by 
+
+
+```bash
+tart with dumping a space by 
 ./confluence-dumper grab -page-key SPACEKEY
 ./confluence-dumper grab -page-id ID
 
@@ -102,7 +104,4 @@ Use "confluence-scraper [command] --help" for more information about a command.
 ./confluence-dumper toc-pdf-tool qpdf 
 ./confluence-dumper toc -pdf-tool pdftk
 
-``` 
-
-
-
+```
